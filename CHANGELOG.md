@@ -1,6 +1,6 @@
 # Changes
 
-## Unreleased
+## 1.2.8
 
 - **Windows: the widget no longer uses CPU while idle** (sync checks and list refreshes only do work when something
   changed). Changes from your phone still arrive within ~12 s, and edits made by other programs still show within a
