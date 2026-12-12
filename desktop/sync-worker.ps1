@@ -84,6 +84,7 @@ $applySharePlan = {
 # changes requested from the UI (conflict resolutions) go straight to the outbox: they are not in the
 # files yet, so they must not touch the base, or the next diff would undo them
 function Add-QueuedChanges($st, $requests) {
+  if (@($requests).Count) { Clear-IdleMark $st }   # (the next cycle is a full one)
   foreach ($q in $requests) {
     if ($q.kind -eq 'task' -and $q.field -eq 'restore') {
       # Recently deleted put this task back in its list on purpose: not a save from before a remote delete

@@ -1,5 +1,15 @@
 # Changes
 
+## Unreleased
+
+- **Windows: the widget no longer uses CPU while idle** (sync checks and list refreshes only do work when something
+  changed). Changes from your phone still arrive within ~12 s, and edits made by other programs still show within a
+  second or two.
+
+Code: `Get-LocalSignature` / `Test-IdleCycle` / `Invoke-SyncRequest` and `Save-SyncState` (writes only a changed state)
+in `desktop/sync-core.ps1`; `Start-ListsWatch` / `Test-FilesLook` in `desktop/widget.ps1`. Tests: "Idle cycles" in
+`desktop/tests/sync-core.tests.ps1`, the widget's self-check (the lists folder watcher).
+
 ## 1.2.7
 
 **Your AI can rename, reorder, delete and restore lists** (Connect Claude / Connect ChatGPT, through your sync

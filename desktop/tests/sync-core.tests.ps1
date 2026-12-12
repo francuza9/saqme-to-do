@@ -876,6 +876,119 @@ Test-Case 'Restore them with nothing held back does nothing; a list written a mo
   Assert-True ($null -eq (Get-RestorePlan $st (Read-LocalLists $d) $d).Plan) 'a list written a moment ago: later'
 }
 
+# ---------------------------------------------------------------- idle cycles (Test-IdleCycle, Save-SyncState)
+Write-Host 'Idle cycles'
+# a synced list after one full cycle that ended clean; Read-LocalLists counted in $script:reads
+function New-IdleSetup {
+  $d = New-TempLists
+  Write-List $d 'Work' "- [ ] A ^aaaaaaaa`n- [ ] B ^bbbbbbbb`n"
+  $st = New-SyncedState @((New-ProjectRow 'proj0001' 'Work'), (New-TaskRow 'aaaaaaaa' 'proj0001' $null 'a0' 'A'), (New-TaskRow 'bbbbbbbb' 'proj0001' $null 'a1' 'B')) @{ proj0001 = 'Work' }
+  $srv = New-FakeServer @()
+  $r = Invoke-TestCycle $st $d $srv $null $null
+  if ($r.Status -ne 'synced' -or $r.Retry) { throw "setup: $($r.Status) $($r.Message)" }
+  return @{ Dir = $d; State = $st; Srv = $srv; StatePath = (Join-Path $d '.state-test.json') }
+}
+$script:reads = @{ n = 0 }
+$countReads = { $orig = ${function:Read-LocalLists}; $count = $script:reads; return { $count.n++; & $orig @args }.GetNewClosure() }
+Test-Case 'nothing changed: the cycle only asks for news; no list is read, the state is not written' {
+  $x = New-IdleSetup
+  ${function:Read-LocalLists} = & $countReads; $script:reads.n = 0
+  $before = (Get-Item -LiteralPath $x.StatePath).LastWriteTimeUtc
+  $asked = $x.Srv.Got.Count
+  foreach ($i in 1..3) {
+    $r = Invoke-TestCycle $x.State $x.Dir $x.Srv $null $null
+    Assert-Eq $r.Status 'synced'; Assert-True (-not $r.Retry) 'no retry'
+  }
+  Assert-Eq $script:reads.n 0 'lists read'
+  Assert-Eq (Get-Item -LiteralPath $x.StatePath).LastWriteTimeUtc $before 'state written'
+  Assert-Eq ($x.Srv.Got.Count - $asked) 3 'asked for news'
+  Assert-Eq @($x.Srv.Got[$x.Srv.Got.Count - 1].changes).Count 0 'sent nothing'
+  Assert-Eq $x.Srv.Got[$x.Srv.Got.Count - 1].cursor 10 'on the same cursor'
+}
+Test-Case 'after idle cycles: an edit in a list is sent, then idle again' {
+  $x = New-IdleSetup
+  [void](Invoke-TestCycle $x.State $x.Dir $x.Srv $null $null)
+  Write-List $x.Dir 'Work' "- [x] A ^aaaaaaaa`n- [ ] B ^bbbbbbbb`n" 20   # (the same length)
+  $x.Srv.Rows = @((New-TaskRow 'aaaaaaaa' 'proj0001' $null 'a0' 'A' 'x' 300))   # (what the server answers: the row as it has it now)
+  ${function:Read-LocalLists} = & $countReads
+  $r = Invoke-TestCycle $x.State $x.Dir $x.Srv $null $null
+  Assert-Eq $r.Status 'synced'; Assert-True ($script:reads.n -gt 0) 'the lists were read'
+  $sent = @($x.Srv.Got[$x.Srv.Got.Count - 1].changes)
+  Assert-Eq $sent.Count 1 'sent'; Assert-Eq $sent[0]['id'] 'aaaaaaaa'; Assert-Eq $sent[0]['fields']['status']['v'] 'x'
+  Assert-Eq (Read-SyncState $x.StatePath).S['task:aaaaaaaa']['fields']['status']['v'] 'x' 'in the state on disk'
+  $script:reads.n = 0
+  [void](Invoke-TestCycle $x.State $x.Dir $x.Srv $null $null)
+  Assert-Eq $script:reads.n 0 'idle again'
+}
+Test-Case 'after idle cycles: a change from the server is applied with that one answer, then idle again' {
+  $x = New-IdleSetup
+  [void](Invoke-TestCycle $x.State $x.Dir $x.Srv $null $null)
+  $x.Srv.Rows = @((New-TaskRow 'cccccccc' 'proj0001' $null 'a2' 'C from the phone' ' ' 200))   # (the fake server sends a row once)
+  $asked = $x.Srv.Got.Count
+  $r = Invoke-TestCycle $x.State $x.Dir $x.Srv $null $null
+  Assert-Eq $r.Status 'synced'; Assert-Eq $r.Received 1 'received'
+  Assert-Eq ($x.Srv.Got.Count - $asked) 1 'one request'
+  Assert-Eq (Read-List $x.Dir 'Work') "- [ ] A ^aaaaaaaa`n- [ ] B ^bbbbbbbb`n- [ ] C from the phone ^cccccccc`n"
+  Assert-True ((Read-SyncState $x.StatePath).S.ContainsKey('task:cccccccc')) 'in the state on disk'
+  [IO.File]::SetLastWriteTimeUtc((Join-Path $x.Dir 'Work.md'), [DateTime]::UtcNow.AddSeconds(-10))
+  ${function:Read-LocalLists} = & $countReads
+  [void](Invoke-TestCycle $x.State $x.Dir $x.Srv $null $null)   # (the written list, read once)
+  $script:reads.n = 0
+  [void](Invoke-TestCycle $x.State $x.Dir $x.Srv $null $null)
+  Assert-Eq $script:reads.n 0 'idle again'
+}
+Test-Case 'a full cycle when something waits: an outbox, held-back deletes, Restore them, confirmed deletes, a request from the app' {
+  ${function:Read-LocalLists} = & $countReads
+  $cases = @(
+    @{ What = 'outbox'; Set = { param($x) [void]$x.State.Outbox.Add(@{ kind = 'task'; id = 'bbbbbbbb'; fields = @{ status = @{ v = 'x'; ts = 300; base = 100 } } }) } }
+    @{ What = 'guard'; Set = { param($x) $x.State.Guard = @{ ids = @('task:zzzzzzzz') } } }
+    @{ What = 'restore'; Ctx = @{ Restore = $true } }
+    @{ What = 'confirmed deletes'; Ctx = @{ AllowMassDelete = $true } }
+    @{ What = 'a request from the app'; Set = { param($x) Clear-IdleMark $x.State } }
+    @{ What = 'another reminder time'; Ctx = @{ NotifyAt = '08:30' } })
+  foreach ($c in $cases) {
+    $x = New-IdleSetup
+    [void](Invoke-TestCycle $x.State $x.Dir $x.Srv $null $null)
+    if ($c.Set) { & $c.Set $x }
+    $script:reads.n = 0; $script:testDir = $x.Dir
+    $ctx = @{ State = $x.State; StatePath = $x.StatePath; ListsDir = $x.Dir; Url = 'https://owner.example'; Token = 't'; DeviceId = 'pc-test'; NotifyAt = ''
+              ApplyPlan = { param($plan) return ((Invoke-PlanOps $plan.Ops $script:testDir) -eq @($plan.Ops).Count) }; Transport = $script:fakeTransport; SettleMs = 0 }
+    if ($c.Ctx) { foreach ($k in @($c.Ctx.Keys)) { $ctx[$k] = $c.Ctx[$k] } }
+    [void](Invoke-SyncCycle $ctx)
+    Assert-True ($script:reads.n -gt 0) "$($c.What): the lists were read"
+  }
+}
+Test-Case 'the local signature: what a cycle reads; none while a list was written in the last 3 s (FAT keeps 2-second times)' {
+  $d = New-TempLists
+  Write-List $d 'Work' "- [ ] A ^aaaaaaaa`n"
+  $a = Get-LocalSignature @{ ListsDir = $d; NotifyAt = '' }
+  Assert-True ($a -and $a -ceq (Get-LocalSignature @{ ListsDir = $d; NotifyAt = '' })) 'the same twice'
+  Assert-True ($a -cne (Get-LocalSignature @{ ListsDir = $d; NotifyAt = '09:00' })) 'the reminder time counts'
+  Assert-True ($a -cne (Get-LocalSignature @{ ListsDir = $d; NotifyAt = ''; View = @{ Exclude = @{ Shared = $true } } })) 'which lists count'
+  [IO.File]::WriteAllText((Join-Path $d '.order'), "Work`n"); [IO.File]::SetLastWriteTimeUtc((Join-Path $d '.order'), [DateTime]::UtcNow.AddSeconds(-10))
+  Assert-True ($a -cne (Get-LocalSignature @{ ListsDir = $d; NotifyAt = '' })) 'the order counts'
+  Write-List $d 'Home' "- [ ] H ^hhhhhhhh`n" 1
+  Assert-True ($null -eq (Get-LocalSignature @{ ListsDir = $d; NotifyAt = '' })) 'a list written a moment ago'
+  Assert-True ($null -eq (Get-LocalSignature @{ ListsDir = (Join-Path $d 'gone'); NotifyAt = '' })) 'no folder'
+  Remove-Item -LiteralPath $d -Recurse -Force
+}
+Test-Case 'the state is written only when it changed (the clock alone is no change); a file gone is written again' {
+  $d = New-TempLists; $p = Join-Path $d 'sync\state.json'
+  $st = New-SyncState; $st.cursor = 3
+  Save-SyncState $st $p
+  $st.clockOffset = 1234; $st.lastTs = 99
+  Save-SyncState $st $p
+  Assert-Eq (Read-SyncState $p).clockOffset 0 'the clock alone: not written'
+  $st.cursor = 4
+  Save-SyncState $st $p
+  $back = Read-SyncState $p
+  Assert-Eq $back.cursor 4; Assert-Eq $back.clockOffset 1234; Assert-Eq $back.lastTs 99
+  Remove-Item -LiteralPath $p
+  Save-SyncState $st $p
+  Assert-Eq (Read-SyncState $p).cursor 4 'written again'
+  Remove-Item -LiteralPath $d -Recurse -Force
+}
+
 # ---------------------------------------------------------------- backups (New-ListsBackup, Get-BackupRestorePlan)
 Write-Host 'Backups'
 Test-Case 'backups: one when the lists changed, none while they did not; old ones pruned; bringing one back adds only what is missing' {

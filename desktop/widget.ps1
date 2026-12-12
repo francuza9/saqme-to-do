@@ -549,9 +549,14 @@ function Open-Count([string]$name) {
 function Tab-Signature {
   $parts = @(Get-ChildItem -LiteralPath $listsDir -Filter *.md -File | ForEach-Object { "$($_.Name):$($_.LastWriteTimeUtc.Ticks)" })
   foreach ($f in @($orderFile, (Join-Path $listsDir '.remotes.json'))) { if (Test-Path -LiteralPath $f) { $parts += (Get-Item -LiteralPath $f).LastWriteTimeUtc.Ticks } }
-  $parts += (Get-Date).ToString('yyyy-MM-dd')   # (what is due today changes at midnight)
-  if ($script:sync -and $script:sync.SharedByMe) { $parts += (@($script:sync.SharedByMe.Keys) | Sort-Object) -join ',' }   # badges of lists shared by this PC
+  $parts += Tab-Extras
   return ($parts -join '|')
+}
+# what the tabs show besides the files (the end of Tab-Signature, cheap enough for every few ticks)
+function Tab-Extras {
+  $x = (Get-Date).ToString('yyyy-MM-dd')   # (what is due today changes at midnight)
+  if ($script:sync -and $script:sync.SharedByMe) { $x += '|' + ((@($script:sync.SharedByMe.Keys) | Sort-Object) -join ',') }   # badges of lists shared by this PC
+  return $x
 }
 
 # ---------------------------------------------------------------- row geometry
@@ -5040,6 +5045,7 @@ function Quit-App {
   if ($script:saveFailed) { Save-Items }
   if ($script:saveFailed) { Save-Recovery }   # still not written: keep a copy rather than lose the edits
   Stop-SyncLoop
+  Stop-ListsWatch
   $script:quitting = $true
   try { $tray.Visible = $false; $tray.Dispose() } catch {}
   $w.Close()
@@ -5101,7 +5107,53 @@ if (-not $SmokeTest) {
   }
 }
 
-# live reload when files change on disk (e.g. an AI assistant edits a list or adds a project)
+# live reload when files change on disk (e.g. an AI assistant edits a list or adds a project). The lists folder is
+# watched: the timer looks at the files (the open list, Tab-Signature) 300 ms after the last change there, when the
+# open list or what it was loaded from changed, and every 10 s in case the watcher missed something (its Error event,
+# a full buffer, forces a look too). Its events come on another thread and wait in PowerShell's event queue until
+# the timer reads them, here on the UI thread. Without a watcher the timer looks on every tick.
+$ListsWatchEvents = 'Changed', 'Created', 'Deleted', 'Renamed', 'Error'
+$script:listsWatch = $null; $script:filesDirty = $true; $script:filesChangedAt = [DateTime]::MinValue
+$script:filesPollAt = [DateTime]::MinValue; $script:filesLooked = $null
+function Start-ListsWatch {
+  try {
+    $fsw = New-Object IO.FileSystemWatcher($listsDir)
+    $fsw.NotifyFilter = [IO.NotifyFilters]'FileName, LastWrite, Size'
+    foreach ($e in $ListsWatchEvents) { [void](Register-ObjectEvent -InputObject $fsw -EventName $e -SourceIdentifier "ListsWatch.$e") }
+    $fsw.EnableRaisingEvents = $true
+    $script:listsWatch = $fsw
+  } catch { Stop-ListsWatch }
+}
+function Stop-ListsWatch {
+  foreach ($e in $ListsWatchEvents) { Unregister-Event -SourceIdentifier "ListsWatch.$e" -ErrorAction SilentlyContinue }
+  if ($script:listsWatch) { try { $script:listsWatch.Dispose() } catch {} }
+  $script:listsWatch = $null
+  foreach ($ev in @(Get-Event -ErrorAction SilentlyContinue)) { if ($ev.SourceIdentifier -like 'ListsWatch.*') { Remove-Event -EventIdentifier $ev.EventIdentifier } }
+}
+function Test-ListsFile([string]$name) { return ($name -and ($name.EndsWith('.md', [StringComparison]::OrdinalIgnoreCase) -or $name -eq '.order' -or $name -eq '.remotes.json')) }
+function Get-OpenListStamp { return "$($script:todo)|$(if ($script:lastWrite) { $script:lastWrite.Ticks })" }
+# $true when the timer should look at the files now; Complete-FilesLook once it did
+function Test-FilesLook {
+  if (-not $script:listsWatch) { return $true }
+  $failed = $false
+  if ($ExecutionContext.Events.ReceivedEvents.Count) { foreach ($ev in @(Get-Event -ErrorAction SilentlyContinue)) {
+    if ($ev.SourceIdentifier -notlike 'ListsWatch.*') { continue }
+    $a = $ev.SourceEventArgs
+    if ($ev.SourceIdentifier -eq 'ListsWatch.Error') { $failed = $true }
+    if ($failed -or (Test-ListsFile $a.Name) -or ($a -is [IO.RenamedEventArgs] -and (Test-ListsFile $a.OldName))) {
+      $script:filesDirty = $true
+      if ($ev.TimeGenerated -gt $script:filesChangedAt) { $script:filesChangedAt = $ev.TimeGenerated }
+    }
+    Remove-Event -EventIdentifier $ev.EventIdentifier
+  } }   # (a cmdlet call only when something came)
+  if ($failed) { Stop-ListsWatch; Start-ListsWatch }   # (a full buffer, or the folder went away and came back)
+  $now = [DateTime]::Now
+  return (($script:filesDirty -and ($now - $script:filesChangedAt).TotalMilliseconds -ge 300) -or $now -ge $script:filesPollAt -or
+          (Get-OpenListStamp) -cne $script:filesLooked)
+}
+function Complete-FilesLook {
+  $script:filesDirty = $false; $script:filesPollAt = (Get-Date).AddSeconds(10); $script:filesLooked = Get-OpenListStamp
+}
 $script:tick = 0
 $timer = New-Object System.Windows.Threading.DispatcherTimer
 $timer.Interval = [TimeSpan]::FromMilliseconds(800)
@@ -5153,20 +5205,23 @@ $timer.Add_Tick({
   if ($script:editItem -or $script:tabEditing -or $script:notesBox -or $script:drag -or (Test-PopupOpen)) { return }
   if ($script:listBusy) { if (Use-Loaded (Load-Items -Settle)) { Render }; return }   # waiting for another program
   if ($script:saveFailed) { Save-Items; return }   # keep trying; never reload over unsaved changes
-  if (-not (Test-Path -LiteralPath $script:todo)) {
+  $look = Test-FilesLook   # (returning before Complete-FilesLook below: looked at again on the next tick)
+  if ($look -and -not (Test-Path -LiteralPath $script:todo)) {
     $n = @(Get-ProjectNames)
     if ($n.Count) { Switch-Project $n[0] } else { Switch-Project 'General' }
     return
   }
-  try {
-    $lw = (Get-Item -LiteralPath $script:todo -ErrorAction Stop).LastWriteTimeUtc
-    if ($lw -ne $script:lastWrite) {
-      # changed by another program: read it once it has settled (it may still be writing)
-      $new = Load-Items -Settle
-      if ($null -ne $new) { [void](Use-Loaded $new); Render }
-      return
-    }
-  } catch {}
+  if ($look) {
+    try {
+      $lw = (Get-Item -LiteralPath $script:todo -ErrorAction Stop).LastWriteTimeUtc
+      if ($lw -ne $script:lastWrite) {
+        # changed by another program: read it once it has settled (it may still be writing)
+        $new = Load-Items -Settle
+        if ($null -ne $new) { [void](Use-Loaded $new); Render }
+        return
+      }
+    } catch {}
+  }
   $script:tick++
   if ($script:tick % 12 -eq 0 -and $script:cfg.theme -eq 'auto' -and (Resolve-Theme 'auto') -ne $script:themeName) { Apply-Theme (Resolve-Theme 'auto') }
   if ($script:tick -eq 6 -or $script:tick % 37 -eq 0) { try { Check-Reminders } catch {} }
@@ -5174,7 +5229,11 @@ $timer.Add_Tick({
     $nb = (Get-ListsBackups $DataDir) | Select-Object -First 1
     if (-not $nb -or ((Get-Date) - $nb.At).TotalHours -ge 24) { [void](New-ListsBackup $DataDir 'daily') }
   }
-  if ($script:tick % 3 -eq 0) { if ((Tab-Signature) -ne $script:tabSig) { if ($script:todayView) { Render } else { Render-Tabs } } }   # (For Today shows every list: any file changing redraws it)
+  if ($look -or ($script:tick % 3 -eq 0 -and -not ([string]$script:tabSig).EndsWith('|' + (Tab-Extras)))) {
+    $sig = Tab-Signature
+    if ($sig -ne $script:tabSig) { if ($script:todayView) { Render } else { Render-Tabs } }   # (For Today shows every list: any file changing redraws it)
+    if ($look -and $script:tabSig -eq $sig) { Complete-FilesLook }   # (tabs that could not be drawn now: looked at again)
+  }
   # midnight: refresh deadline labels (Today / Tomorrow / overdue)
   # (and each minute in For Today, where a task whose time has just passed moves up to Overdue)
   if ($script:tick % 75 -eq 0) { $d = (Get-Date).Date; if ($d -ne $script:lastDay -or $script:todayView) { $script:lastDay = $d; Render } }
@@ -5456,6 +5515,17 @@ if ($SmokeTest) {
     $first.Mark = '/'; Save-Items
     $after = [IO.File]::ReadAllText($script:todo)
     if ($after -notmatch 'added by an assistant' -or $after -notmatch '- \[/\] smoke task one') { throw "outside edit lost: $after" }
+    # the lists folder is watched: the timer looks at the files after a change there, not before (Test-FilesLook)
+    Start-ListsWatch
+    if (-not $script:listsWatch) { throw 'the lists folder is not watched' }
+    Start-Sleep -Milliseconds 400; [void](Test-FilesLook); Complete-FilesLook
+    if (Test-FilesLook) { throw 'looked at the files without a change' }
+    $disk = [IO.File]::ReadAllText($script:todo)
+    Write-TextFileAtomic $script:todo ($disk + "- [ ] watched edit ^wwwwwww1`n")
+    $until = (Get-Date).AddSeconds(5)
+    while (-not (Test-FilesLook)) { if ((Get-Date) -gt $until) { throw 'an outside edit was not noticed' }; Start-Sleep -Milliseconds 100 }
+    Complete-FilesLook; Stop-ListsWatch
+    [void](Use-Loaded (Load-Items))
     # Drag and drop through the code the mouse handlers run (Start-Drag / Drag-Move / End-Drag), Alt+Up/Down,
     # Ctrl+Z, a delete and its restore from Recently deleted, and the save guard: a list never loses a task
     # that was not deleted (1.0.0 lost every dragged task, and sync sent them as deletes)
@@ -5927,6 +5997,7 @@ if ($SmokeTest) {
   if ($script:smokeTemp) { Remove-Item -LiteralPath $DataDir -Recurse -Force -ErrorAction SilentlyContinue }
   exit $code
 }
+Start-ListsWatch
 $timer.Start()
 
 if (-not $script:startHidden) { $w.Show() }   # (else in the tray only, as it was before the updater restarted it)

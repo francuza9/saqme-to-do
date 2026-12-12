@@ -913,11 +913,24 @@ function Read-SyncState([string]$path) {
   return $st
 }
 
+# A state is written only when it changed since Save-SyncState last wrote that file (and the file is still the one it
+# wrote). clockOffset and lastTs alone are no reason to write: they go with the next change (lastTs only matters
+# once a change used it, and that change is in the state too).
+$script:SavedStates = @{}   # path -> @{ Body (the state without those two, as JSON); Length; Time }
 function Save-SyncState($st, [string]$path) {
   Assert-RealAppData $path   # (before the folder is made, too)
+  $rest = @{}; foreach ($k in @($st.Keys)) { if ($k -cne 'clockOffset' -and $k -cne 'lastTs') { $rest[$k] = $st[$k] } }
+  $body = ConvertTo-JsonText $rest
+  $last = $script:SavedStates[$path]
+  if ($last -and $body -ceq $last.Body) {
+    $fi = New-Object IO.FileInfo($path)
+    if ($fi.Exists -and $fi.Length -eq $last.Length -and $fi.LastWriteTimeUtc -eq $last.Time) { return }
+  }
   $dirPath = [IO.Path]::GetDirectoryName($path)
   if (-not (Test-Path -LiteralPath $dirPath)) { [void](New-Item -ItemType Directory -Path $dirPath -Force) }
-  Write-TextFileAtomic $path (ConvertTo-JsonText $st)
+  Write-TextFileAtomic $path ('{"clockOffset":' + (ConvertTo-JsonText $st.clockOffset) + ',"lastTs":' + (ConvertTo-JsonText $st.lastTs) + ',' + $body.Substring(1))
+  $fi = New-Object IO.FileInfo($path)
+  $script:SavedStates[$path] = @{ Body = $body; Length = $fi.Length; Time = $fi.LastWriteTimeUtc }
 }
 
 function Get-SyncNow($st) {
@@ -2175,6 +2188,85 @@ function Restore-VanishedLists($st, $local, $ctx, $res) {
   $res.Retry = $true
 }
 
+# ---------------------------------------------------------------- idle cycles
+# A cycle with nothing to do here (what it reads locally is as it was when the last full cycle ended clean, and nothing
+# waits to be sent) only asks the server for news; news, or anything local, runs the whole cycle. On an idle PC the
+# 12-second cycles then cost next to nothing. Kept per state object: a state read again from disk starts with a full
+# cycle, and so does one that changes outside a cycle (Clear-IdleMark).
+$script:IdleMarks = New-Object 'System.Runtime.CompilerServices.ConditionalWeakTable[object,object]'
+function Clear-IdleMark($st) { [void]$script:IdleMarks.Remove($st) }
+
+# What a cycle reads locally, cheaply: each list's name, length and time, the order, which lists this engine syncs
+# and the reminder time it sends. $null (never idle) when the folder cannot be read, or a file in it was written in
+# the last 3 s: on a drive that keeps times in 2-second steps (FAT), an edit right after it could look the same.
+function Get-LocalSignature($ctx) {
+  $sb = New-Object System.Text.StringBuilder
+  try { $files = ([IO.DirectoryInfo]$ctx.ListsDir).GetFiles() } catch { return $null }
+  $recent = [DateTime]::UtcNow.AddSeconds(-3)
+  foreach ($f in $files) {
+    if ($f.Extension -ne '.md' -and $f.Name -ne '.order') { continue }
+    if ($f.LastWriteTimeUtc -gt $recent) { return $null }
+    [void]$sb.Append($f.Name).Append('|').Append($f.Length).Append('|').Append($f.LastWriteTimeUtc.Ticks).Append("`n")
+  }
+  $v = $ctx.View
+  if ($v -and $null -ne $v.Only) { [void]$sb.Append("only|$($v.Only)`n") }
+  elseif ($v -and $v.Exclude) { [void]$sb.Append('exclude|' + ((@($v.Exclude.Keys) | Sort-Object) -join '|') + "`n") }
+  $s = $ctx.Scope
+  if ($s) { [void]$sb.Append("scope|$($s.Project)|$($s.File)|$([bool]$s.ReadOnly)`n") }
+  [void]$sb.Append("notify|$($ctx.NotifyAt)")
+  return $sb.ToString()
+}
+
+# Whether this cycle may only ask for news: the same local signature as after the last clean full cycle, on the
+# same cursor, and nothing asked for (no outbox, restore, confirmed deletes, held-back deletes or missing lists).
+function Test-IdleCycle($ctx, $st, $sig) {
+  if (-not $sig -or $ctx.Restore -or $ctx.AllowMassDelete -or $st.Guard -or $st.Outbox.Count -or $st.Missing.Count -or $st.S.Count -eq 0) { return $false }
+  $m = $null
+  if (-not $script:IdleMarks.TryGetValue($st, [ref]$m)) { return $false }
+  return ($m.Sig -ceq $sig -and [long]$m.Cursor -eq [long]$st.cursor -and [string]$m.DbId -ceq [string]$st.dbId)
+}
+
+# Whether the answer to a request without changes brought nothing: no rows, no refusals, nothing more, the same
+# cursor and database, no restore, and (one's own server) the same lists shared by this PC.
+function Test-QuietReply($st, $d, $scope) {
+  foreach ($x in @($d['changes']) + @($d['rejected'])) { if ($x) { return $false } }
+  if ($d['more'] -or $d['restored'] -or [long]$d['cursor'] -ne [long]$st.cursor) { return $false }
+  if (-not $st.dbId -or [string]$d['dbId'] -cne [string]$st.dbId) { return $false }
+  if (-not $scope -and $null -ne $d['shared'] -and (@($d['shared']) -join "`n") -cne (@($st.Shared) -join "`n")) { return $false }
+  return $true
+}
+
+# One request to the server: its answer (the data), or $null with $res saying why not (offline, auth, error). What
+# every answer says besides the rows goes into $res (the own Worker's API and version, a shared list's access) and
+# the clock offset.
+function Invoke-SyncRequest($ctx, $st, $res, $batch) {
+  $scope = $ctx.Scope
+  $sentAt = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+  try {
+    $body = @{ deviceId = $ctx.DeviceId; cursor = [long]$st.cursor; changes = $batch }
+    $r = $(if ($ctx.Transport) { & $ctx.Transport $body } else { Invoke-SaqmeApi ($ctx.Url.TrimEnd('/') + '/api/sync') $ctx.Token 'POST' $body })
+  } catch {
+    $res.Status = 'offline'; $res.Message = $_.Exception.Message -replace '^offline: ', ''
+    return $null
+  }
+  if ($r.Status -eq 401) {
+    $res.Status = 'auth'
+    $res.Message = $(if ($scope) { 'The owner stopped sharing this list.' } else { 'The server rejected the sync token. Pair this PC again.' })
+    return $null
+  }
+  if ($r.Status -ne 200 -or -not $r.Data) { $res.Status = 'error'; $res.Message = "Server error $($r.Status)"; return $null }
+  $d = $r.Data
+  if (-not $scope) {
+    # what the own Worker runs (one before 1.1.0 does not say: API 1); a shared list's server is someone else's
+    $res.Api = $(if ($d['api'] -is [int] -or $d['api'] -is [long]) { [long]$d['api'] } else { [long]1 })
+    $res.WorkerVersion = [string]$d['version']
+  }
+  if ($scope -and $d['share'] -and @('edit', 'view') -contains [string]$d['share']['access']) { $res.Access = [string]$d['share']['access'] }
+  $recvAt = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+  $st.clockOffset = [long]([long]$d['serverTime'] - ($sentAt + $recvAt) / 2)
+  return $d
+}
+
 # $ctx = @{ State; StatePath; ListsDir; Url; Token; DeviceId; NotifyAt; AllowMassDelete;
 #           ApplyPlan = { param($plan) -> $true when the whole plan was applied };  Log = { param($msg) }
 #           Clock = { -> ms } (tests); Transport = { param($body) -> @{ Status; Data } } (tests; else HTTP to Url)
@@ -2190,8 +2282,18 @@ function Invoke-SyncCycle($ctx) {
   $res = @{ Status = 'synced'; Message = ''; Guarded = 0; Retry = $false; Sent = 0; Received = 0; Refused = @(); Access = $null }
   $settle = $(if ($null -ne $ctx.SettleMs) { [int]$ctx.SettleMs } else { 1500 })
   $scope = $ctx.Scope
-  $local = Read-LocalLists $ctx.ListsDir $settle $ctx.View
   if ($scope) { $st.Files[$scope.Project] = $scope.File }
+  # nothing to do here: only ask for news (Test-IdleCycle); news runs the whole cycle, which takes this answer as
+  # its first one when it has nothing to send either. (The signature is read before the lists, so an edit made
+  # while this cycle runs is never taken for one it saw.)
+  $sig = Get-LocalSignature $ctx
+  $news = $null
+  if (Test-IdleCycle $ctx $st $sig) {
+    $news = Invoke-SyncRequest $ctx $st $res @()
+    if ($null -eq $news -or (Test-QuietReply $st $news $scope)) { return $res }
+  }
+  Clear-IdleMark $st
+  $local = Read-LocalLists $ctx.ListsDir $settle $ctx.View
   $firstSync = ($st.S.Count -eq 0)   # nothing reconciled yet: pull everything first (resumes after interruptions)
   if ($ctx.Restore -and -not $firstSync) {
     # "Restore them": the held-back tasks go back into the files, the guard is cleared, and the next cycle finds
@@ -2221,34 +2323,13 @@ function Invoke-SyncCycle($ctx) {
     Save-SyncState $st $ctx.StatePath
   }
   # send the outbox (in chunks) and pull everything new
-  $endpoint = $ctx.Url.TrimEnd('/') + '/api/sync'
   for ($round = 0; $round -lt 40; $round++) {
     # (server limit per request; copies: the acknowledgement below edits the outbox entries, not what was sent)
     $batch = @($st.Outbox | Select-Object -First 100 | ForEach-Object { Copy-OutboxEntry $_ })
-    $sentAt = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
-    try {
-      $body = @{ deviceId = $ctx.DeviceId; cursor = [long]$st.cursor; changes = $batch }
-      $r = $(if ($ctx.Transport) { & $ctx.Transport $body } else { Invoke-SaqmeApi $endpoint $ctx.Token 'POST' $body })
-    } catch {
-      $res.Status = 'offline'; $res.Message = $_.Exception.Message -replace '^offline: ', ''
-      return $res
-    }
-    if ($r.Status -eq 401) {
-      $res.Status = 'auth'
-      $res.Message = $(if ($scope) { 'The owner stopped sharing this list.' } else { 'The server rejected the sync token. Pair this PC again.' })
-      return $res
-    }
-    if ($r.Status -ne 200 -or -not $r.Data) { $res.Status = 'error'; $res.Message = "Server error $($r.Status)"; return $res }
-    $d = $r.Data
-    if (-not $scope) {
-      # what the own Worker runs (one before 1.1.0 does not say: API 1); a shared list's server is someone else's
-      $res.Api = $(if ($d['api'] -is [int] -or $d['api'] -is [long]) { [long]$d['api'] } else { [long]1 })
-      $res.WorkerVersion = [string]$d['version']
-    }
-    if ($scope -and $d['share'] -and @('edit', 'view') -contains [string]$d['share']['access']) { $res.Access = [string]$d['share']['access'] }
+    if ($null -ne $news -and $batch.Count -eq 0) { $d = $news }   # (the idle check's answer: the same request)
+    else { $d = Invoke-SyncRequest $ctx $st $res $batch; if ($null -eq $d) { return $res } }
+    $news = $null
     if (-not $scope -and $null -ne $d['shared']) { $st.Shared = @(@($d['shared']) | ForEach-Object { [string]$_ }) }   # this PC's lists others have
-    $recvAt = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
-    $st.clockOffset = [long]([long]$d['serverTime'] - ($sentAt + $recvAt) / 2)
     if ($d['restored'] -or [long]$d['cursor'] -lt [long]$st.cursor) {
       # the server went back in time (restored from a backup): start over like a first sync. The lists keep
       # their content and are merged in again; resending the old base would undo what the restore brought back
@@ -2361,6 +2442,11 @@ function Invoke-SyncCycle($ctx) {
     $st.S[$key] = Copy-Row $r
   }
   Save-SyncState $st $ctx.StatePath
+  # a clean cycle that changed no file: the next ones only ask for news until something changes (Test-IdleCycle)
+  if ($sig -and $diff -and -not $diff.Skipped -and -not $res.Retry -and -not $res.Refused.Count -and -not $ctx.Restore -and -not $ctx.AllowMassDelete -and
+      $plan.Ops.Count -eq 0 -and $null -eq $plan.Setting -and $st.Outbox.Count -eq 0 -and -not $st.Guard -and $st.Missing.Count -eq 0) {
+    $script:IdleMarks.Add($st, @{ Sig = $sig; Cursor = [long]$st.cursor; DbId = [string]$st.dbId })
+  }
   return $res
 }
 

@@ -47,10 +47,14 @@
 
 - **UI thread** (WPF dispatcher): everything visible. Every edit is written to the list file at once
   (atomically: temp file + replace; merged by task id if someone else changed the file meanwhile).
-  The UI never waits for the network.
+  The UI never waits for the network. Changes made by other programs are noticed through a watcher on the lists
+  folder (the 800 ms timer looks at the files after a change there, and every 10 s in case it missed one).
 - **Sync loop** (separate runspace, `sync-worker.ps1`): wakes every ~12 s, ~1.6 s after a local edit,
   when the window is shown, or on *Sync now*. It reads the lists, diffs them against the last synced base,
   talks to the Worker and computes a **plan** of file changes for whatever arrived from other devices.
+  While nothing changed here since its last clean cycle (the lists' names, sizes and times, `.order`, nothing waiting
+  to be sent) a cycle only asks the Worker for news, and runs in full only when something came
+  (`Test-IdleCycle` in `sync-core.ps1`); `sync\state.json` is written only when it changed.
   It never writes list files itself. It runs one engine for this PC's own Worker (leaving out the lists shared
   with this PC) and then one per shared list, against that list's owner's Worker
   ([sync.md](sync.md#shared-lists)); it also makes every change to `lists\.remotes.json` (join, leave, a
