@@ -5114,15 +5114,16 @@ if (-not $SmokeTest) {
 # the timer reads them, here on the UI thread. Without a watcher the timer looks on every tick.
 $ListsWatchEvents = 'Changed', 'Created', 'Deleted', 'Renamed', 'Error'
 $script:listsWatch = $null; $script:filesDirty = $true; $script:filesChangedAt = [DateTime]::MinValue
-$script:filesPollAt = [DateTime]::MinValue; $script:filesLooked = $null
+$script:filesPollAt = [DateTime]::MinValue; $script:filesLooked = $null; $script:watchRetryAt = [DateTime]::MinValue
 function Start-ListsWatch {
+  $fsw = $null
   try {
     $fsw = New-Object IO.FileSystemWatcher($listsDir)
     $fsw.NotifyFilter = [IO.NotifyFilters]'FileName, LastWrite, Size'
     foreach ($e in $ListsWatchEvents) { [void](Register-ObjectEvent -InputObject $fsw -EventName $e -SourceIdentifier "ListsWatch.$e") }
     $fsw.EnableRaisingEvents = $true
     $script:listsWatch = $fsw
-  } catch { Stop-ListsWatch }
+  } catch { Stop-ListsWatch; if ($fsw) { try { $fsw.Dispose() } catch {} } }   # (the local one is not in $script:listsWatch yet)
 }
 function Stop-ListsWatch {
   foreach ($e in $ListsWatchEvents) { Unregister-Event -SourceIdentifier "ListsWatch.$e" -ErrorAction SilentlyContinue }
@@ -5134,19 +5135,23 @@ function Test-ListsFile([string]$name) { return ($name -and ($name.EndsWith('.md
 function Get-OpenListStamp { return "$($script:todo)|$(if ($script:lastWrite) { $script:lastWrite.Ticks })" }
 # $true when the timer should look at the files now; Complete-FilesLook once it did
 function Test-FilesLook {
-  if (-not $script:listsWatch) { return $true }
+  if (-not $script:listsWatch) {   # (it could not be started: looks on every tick, and starting it is tried again every 10 s)
+    if ([DateTime]::Now -ge $script:watchRetryAt) { $script:watchRetryAt = [DateTime]::Now.AddSeconds(10); Start-ListsWatch }
+    return $true
+  }
   $failed = $false
   if ($ExecutionContext.Events.ReceivedEvents.Count) { foreach ($ev in @(Get-Event -ErrorAction SilentlyContinue)) {
     if ($ev.SourceIdentifier -notlike 'ListsWatch.*') { continue }
     $a = $ev.SourceEventArgs
-    if ($ev.SourceIdentifier -eq 'ListsWatch.Error') { $failed = $true }
-    if ($failed -or (Test-ListsFile $a.Name) -or ($a -is [IO.RenamedEventArgs] -and (Test-ListsFile $a.OldName))) {
+    $isError = $ev.SourceIdentifier -eq 'ListsWatch.Error'
+    if ($isError) { $failed = $true }
+    if ($isError -or (Test-ListsFile $a.Name) -or ($a -is [IO.RenamedEventArgs] -and (Test-ListsFile $a.OldName))) {
       $script:filesDirty = $true
       if ($ev.TimeGenerated -gt $script:filesChangedAt) { $script:filesChangedAt = $ev.TimeGenerated }
     }
     Remove-Event -EventIdentifier $ev.EventIdentifier
   } }   # (a cmdlet call only when something came)
-  if ($failed) { Stop-ListsWatch; Start-ListsWatch }   # (a full buffer, or the folder went away and came back)
+  if ($failed) { Stop-ListsWatch; Start-ListsWatch; $script:watchRetryAt = [DateTime]::Now.AddSeconds(10); return $true }   # (a full buffer, or the folder went away and came back: a look now, not after the debounce)
   $now = [DateTime]::Now
   return (($script:filesDirty -and ($now - $script:filesChangedAt).TotalMilliseconds -ge 300) -or $now -ge $script:filesPollAt -or
           (Get-OpenListStamp) -cne $script:filesLooked)
@@ -5220,7 +5225,7 @@ $timer.Add_Tick({
         if ($null -ne $new) { [void](Use-Loaded $new); Render }
         return
       }
-    } catch {}
+    } catch { return }   # (not readable just now: the flag stays set, the next tick looks again)
   }
   $script:tick++
   if ($script:tick % 12 -eq 0 -and $script:cfg.theme -eq 'auto' -and (Resolve-Theme 'auto') -ne $script:themeName) { Apply-Theme (Resolve-Theme 'auto') }
@@ -5992,6 +5997,7 @@ if ($SmokeTest) {
     $code = 1
   }
   Stop-SyncLoop
+  Stop-ListsWatch
   try { $tray.Dispose() } catch {}
   if ($script:mutexHeld) { try { $mutex.ReleaseMutex() } catch {} }
   if ($script:smokeTemp) { Remove-Item -LiteralPath $DataDir -Recurse -Force -ErrorAction SilentlyContinue }

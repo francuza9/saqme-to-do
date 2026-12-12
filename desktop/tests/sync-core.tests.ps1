@@ -889,17 +889,25 @@ function New-IdleSetup {
   return @{ Dir = $d; State = $st; Srv = $srv; StatePath = (Join-Path $d '.state-test.json') }
 }
 $script:reads = @{ n = 0 }
+# the worker's own Add-QueuedChanges (sync-worker.ps1 runs a loop when loaded, so only that function is taken from it)
+$workerAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot '..\sync-worker.ps1'), [ref]$null, [ref]$null)
+$qc = $workerAst.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Add-QueuedChanges' }, $true)
+if (-not $qc) { throw 'Add-QueuedChanges not found in sync-worker.ps1' }
+. ([scriptblock]::Create($qc.Extent.Text))
 $countReads = { $orig = ${function:Read-LocalLists}; $count = $script:reads; return { $count.n++; & $orig @args }.GetNewClosure() }
 Test-Case 'nothing changed: the cycle only asks for news; no list is read, the state is not written' {
   $x = New-IdleSetup
-  ${function:Read-LocalLists} = & $countReads; $script:reads.n = 0
-  $before = (Get-Item -LiteralPath $x.StatePath).LastWriteTimeUtc
-  $asked = $x.Srv.Got.Count
-  foreach ($i in 1..3) {
-    $r = Invoke-TestCycle $x.State $x.Dir $x.Srv $null $null
-    Assert-Eq $r.Status 'synced'; Assert-True (-not $r.Retry) 'no retry'
-  }
-  Assert-Eq $script:reads.n 0 'lists read'
+  $origRead = ${function:Read-LocalLists}
+  try {
+    ${function:Read-LocalLists} = & $countReads; $script:reads.n = 0
+    $before = (Get-Item -LiteralPath $x.StatePath).LastWriteTimeUtc
+    $asked = $x.Srv.Got.Count
+    foreach ($i in 1..3) {
+      $r = Invoke-TestCycle $x.State $x.Dir $x.Srv $null $null
+      Assert-Eq $r.Status 'synced'; Assert-True (-not $r.Retry) 'no retry'
+    }
+    Assert-Eq $script:reads.n 0 'lists read'
+  } finally { ${function:Read-LocalLists} = $origRead }
   Assert-Eq (Get-Item -LiteralPath $x.StatePath).LastWriteTimeUtc $before 'state written'
   Assert-Eq ($x.Srv.Got.Count - $asked) 3 'asked for news'
   Assert-Eq @($x.Srv.Got[$x.Srv.Got.Count - 1].changes).Count 0 'sent nothing'
@@ -910,15 +918,18 @@ Test-Case 'after idle cycles: an edit in a list is sent, then idle again' {
   [void](Invoke-TestCycle $x.State $x.Dir $x.Srv $null $null)
   Write-List $x.Dir 'Work' "- [x] A ^aaaaaaaa`n- [ ] B ^bbbbbbbb`n" 20   # (the same length)
   $x.Srv.Rows = @((New-TaskRow 'aaaaaaaa' 'proj0001' $null 'a0' 'A' 'x' 300))   # (what the server answers: the row as it has it now)
-  ${function:Read-LocalLists} = & $countReads
-  $r = Invoke-TestCycle $x.State $x.Dir $x.Srv $null $null
-  Assert-Eq $r.Status 'synced'; Assert-True ($script:reads.n -gt 0) 'the lists were read'
+  $origRead = ${function:Read-LocalLists}
+  try {
+    ${function:Read-LocalLists} = & $countReads; $script:reads.n = 0
+    $r = Invoke-TestCycle $x.State $x.Dir $x.Srv $null $null
+    Assert-Eq $r.Status 'synced'; Assert-True ($script:reads.n -gt 0) 'the lists were read'
   $sent = @($x.Srv.Got[$x.Srv.Got.Count - 1].changes)
   Assert-Eq $sent.Count 1 'sent'; Assert-Eq $sent[0]['id'] 'aaaaaaaa'; Assert-Eq $sent[0]['fields']['status']['v'] 'x'
   Assert-Eq (Read-SyncState $x.StatePath).S['task:aaaaaaaa']['fields']['status']['v'] 'x' 'in the state on disk'
   $script:reads.n = 0
   [void](Invoke-TestCycle $x.State $x.Dir $x.Srv $null $null)
   Assert-Eq $script:reads.n 0 'idle again'
+  } finally { ${function:Read-LocalLists} = $origRead }
 }
 Test-Case 'after idle cycles: a change from the server is applied with that one answer, then idle again' {
   $x = New-IdleSetup
@@ -931,20 +942,25 @@ Test-Case 'after idle cycles: a change from the server is applied with that one 
   Assert-Eq (Read-List $x.Dir 'Work') "- [ ] A ^aaaaaaaa`n- [ ] B ^bbbbbbbb`n- [ ] C from the phone ^cccccccc`n"
   Assert-True ((Read-SyncState $x.StatePath).S.ContainsKey('task:cccccccc')) 'in the state on disk'
   [IO.File]::SetLastWriteTimeUtc((Join-Path $x.Dir 'Work.md'), [DateTime]::UtcNow.AddSeconds(-10))
-  ${function:Read-LocalLists} = & $countReads
-  [void](Invoke-TestCycle $x.State $x.Dir $x.Srv $null $null)   # (the written list, read once)
-  $script:reads.n = 0
-  [void](Invoke-TestCycle $x.State $x.Dir $x.Srv $null $null)
-  Assert-Eq $script:reads.n 0 'idle again'
+  $origRead = ${function:Read-LocalLists}
+  try {
+    ${function:Read-LocalLists} = & $countReads
+    [void](Invoke-TestCycle $x.State $x.Dir $x.Srv $null $null)   # (the written list, read once)
+    $script:reads.n = 0
+    [void](Invoke-TestCycle $x.State $x.Dir $x.Srv $null $null)
+    Assert-Eq $script:reads.n 0 'idle again'
+  } finally { ${function:Read-LocalLists} = $origRead }
 }
 Test-Case 'a full cycle when something waits: an outbox, held-back deletes, Restore them, confirmed deletes, a request from the app' {
+  $origRead = ${function:Read-LocalLists}
   ${function:Read-LocalLists} = & $countReads
+  try {
   $cases = @(
     @{ What = 'outbox'; Set = { param($x) [void]$x.State.Outbox.Add(@{ kind = 'task'; id = 'bbbbbbbb'; fields = @{ status = @{ v = 'x'; ts = 300; base = 100 } } }) } }
     @{ What = 'guard'; Set = { param($x) $x.State.Guard = @{ ids = @('task:zzzzzzzz') } } }
     @{ What = 'restore'; Ctx = @{ Restore = $true } }
     @{ What = 'confirmed deletes'; Ctx = @{ AllowMassDelete = $true } }
-    @{ What = 'a request from the app'; Set = { param($x) Clear-IdleMark $x.State } }
+    @{ What = 'a request from the app'; Set = { param($x) Add-QueuedChanges $x.State @(@{ kind = 'task'; id = 'bbbbbbbb'; field = 'restore' }) } }
     @{ What = 'another reminder time'; Ctx = @{ NotifyAt = '08:30' } })
   foreach ($c in $cases) {
     $x = New-IdleSetup
@@ -957,6 +973,7 @@ Test-Case 'a full cycle when something waits: an outbox, held-back deletes, Rest
     [void](Invoke-SyncCycle $ctx)
     Assert-True ($script:reads.n -gt 0) "$($c.What): the lists were read"
   }
+  } finally { ${function:Read-LocalLists} = $origRead }
 }
 Test-Case 'the local signature: what a cycle reads; none while a list was written in the last 3 s (FAT keeps 2-second times)' {
   $d = New-TempLists
